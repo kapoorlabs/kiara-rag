@@ -119,6 +119,19 @@ describe("createRagIndex", () => {
     expect(result.correctedKeywords["paymnt"]).toBe("payment");
   });
 
+  it("expands queries via pseudo-relevance feedback when asked", async () => {
+    const index = createRagIndex<DocMeta>({
+      fields: [numberField("year"), textField("category", { caseInsensitive: true })],
+    });
+    await index.addDocuments(DOCS);
+
+    const result = await index.retrieve("paymnt terms", { expand: true });
+
+    expect(result.error).toBeNull();
+    expect(result.strategy).toBe("hybrid-expanded");
+    expect(result.results[0]?.document.text).toContain("payment terms");
+  });
+
   it("returns no results for an empty query without fallback", async () => {
     const index = createRagIndex<DocMeta>({
       fields: [numberField("year"), textField("category", { caseInsensitive: true })],
