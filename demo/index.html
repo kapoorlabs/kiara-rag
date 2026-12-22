@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>kiara-rag demo — filtered retrieval, no server</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      body {
+        margin: 0 auto;
+        padding: 2rem 1rem;
+        max-width: 46rem;
+      }
+      h1 { margin-bottom: 0.25rem; }
+      p.lede { color: gray; margin-top: 0; }
+      form { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 1.5rem 0; }
+      input[type="search"] { flex: 1 1 14rem; padding: 0.5rem 0.75rem; }
+      select { padding: 0.5rem; }
+      button { padding: 0.5rem 1.25rem; cursor: pointer; }
+      .stats { color: gray; font-size: 0.85rem; margin-bottom: 1rem; }
+      .hit { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 8px; padding: 0.75rem 1rem; margin-bottom: 0.75rem; }
+      .hit .score-bar { height: 4px; border-radius: 2px; background: #2da44e; margin-top: 0.5rem; }
+      .hit .meta { font-size: 0.8rem; color: gray; }
+      .correction { font-size: 0.85rem; color: #9a6700; }
+      .empty { color: gray; }
+    </style>
+  </head>
+  <body>
+    <h1>kiara-rag</h1>
+    <p class="lede">
+      Kiara filters narrow the corpus first — only those chunks get embedded and ranked.
+      Everything runs in your browser; try a typo like <code>paymnt</code>.
+    </p>
+    <form id="search-form">
+      <input id="query" type="search" placeholder="e.g. payment terms, vacation days, rate limits" autocomplete="off" />
+      <select id="category">
+        <option value="">any category</option>
+        <option value="hr">hr</option>
+        <option value="finance">finance</option>
+        <option value="engineering">engineering</option>
+      </select>
+      <select id="year">
+        <option value="">any year</option>
+        <option value="2025">2025+</option>
+        <option value="2024">2024+</option>
+        <option value="2023">2023+</option>
+      </select>
+      <button type="submit">Retrieve</button>
+    </form>
+    <div id="stats" class="stats"></div>
+    <div id="results"></div>
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>
