@@ -5,6 +5,7 @@ import {
   defineSchema,
   textField,
   type CompiledSchema,
+  type Condition,
   type KeywordSearchOptions,
   type KeywordSearchResult,
   type SchemaFieldInput,
@@ -41,15 +42,10 @@ export interface KiaraRagIndexOptions<TMeta extends object> {
   readonly storeOptions?: StoreOptions;
 }
 
-interface CandidateScore<TMeta extends object> {
-  readonly row: DocRow<TMeta>;
-  readonly score: number;
-}
-
 /**
  * A retrieval index that pairs Kiara TS — structured metadata filters and
  * typo-tolerant keyword search — with a lazy, locally cached embedding and
- * cosine re-ranking stage. Nothing ever leaves the process.
+ * cosine ranking stage. Nothing ever leaves the process.
  */
 export class KiaraRagIndex<TMeta extends object> {
   private readonly schema: CompiledSchema<DocRow<TMeta>>;
@@ -114,13 +110,14 @@ export class KiaraRagIndex<TMeta extends object> {
   }
 
   /**
-   * Runs the two-stage pipeline: Kiara applies the structured `where`
-   * conditions and typo-tolerant keyword matching to pick lexical
-   * candidates, then only those candidates (plus the query) are embedded and
-   * re-ranked by cosine similarity.
-   *
-   * Invalid `where` conditions are reported through `result.error` instead of
-   * throwing, mirroring the kiara-react hooks.
+   * Runs the retrieval pipeline. Kiara first applies the structured `where`
+   * conditions and typo-tolerant keyword matching. With `mode: "lexical"`
+   * the surviving candidates are re-ranked by cosine similarity. With the
+   * default `"auto"`, the whole filter-passing corpus is also ranked by
+   * cosine and fused with the keyword ranking (reciprocal-rank fusion), and
+   * semantic-only ranking rescues queries where the keyword stage finds
+   * nothing. Invalid `where` conditions are reported through `result.error`
+   * instead of throwing, mirroring the kiara-react hooks.
    */
   async retrieve(
     query: string,
@@ -130,7 +127,108 @@ export class KiaraRagIndex<TMeta extends object> {
     const topK = options.topK ?? 5;
     const candidateLimit = options.candidateLimit ?? this.defaultCandidateLimit;
     const conditions = options.where ?? [];
+    const match = options.match ?? "best";
+    const mode = options.mode ?? "auto";
 
+    const keywordStage = this.runKeywordStage(store, query, conditions, candidateLimit, match);
+    if (keywordStage instanceof QueryValidationError) {
+      return {
+        results: [],
+        strategy: "lexical",
+        matchedKeywords: [],
+        correctedKeywords: {},
+        candidatesConsidered: 0,
+        error: keywordStage,
+      };
+    }
+
+    if (mode === "lexical") {
+      return this.rankLexicalResults(keywordStage, query, topK);
+    }
+
+    // "auto": rank every filter-passing row by cosine similarity and fuse the
+    // two channel rankings. Vectors are cached per chunk text, so the corpus
+    // is embedded once over the index's lifetime.
+    const semanticRows =
+      conditions.length > 0 ? store.search([...conditions], candidateLimit) : store.queryAll();
+    const [queryVector] = await this.embedTexts([query]);
+    await this.embedRows(semanticRows);
+
+    const semanticRanked = semanticRows
+      .map((row) => ({ row, score: this.cosineTo(queryVector, row.text) }))
+      .sort((a, b) => b.score - a.score);
+
+    if (keywordStage.results.length === 0) {
+      // With "minimum" semantics an empty result is the precise answer (no
+      // row contains every keyword), so only the recall-oriented "best" mode
+      // gets the semantic rescue.
+      const rescue = match === "best" && query.trim() !== "";
+      return {
+        results: rescue
+          ? semanticRanked.slice(0, topK).map((entry) => ({ document: entry.row, score: entry.score }))
+          : [],
+        strategy: rescue ? "semantic-fallback" : "lexical",
+        matchedKeywords: keywordStage.matchedKeywords,
+        correctedKeywords: keywordStage.correctedKeywords,
+        candidatesConsidered: semanticRanked.length,
+        error: null,
+      };
+    }
+
+    // Reciprocal-rank fusion of the lexical and semantic channels. The
+    // reported `score` stays the cosine similarity of the semantic channel.
+    const K = 60;
+    const lexRank = new Map<string, number>();
+    keywordStage.results.forEach((row, index) => {
+      if (!lexRank.has(row.text)) lexRank.set(row.text, index);
+    });
+    const semanticRank = new Map<string, { row: DocRow<TMeta>; score: number; rank: number }>();
+    semanticRanked.forEach((entry, index) => {
+      if (!semanticRank.has(entry.row.text)) {
+        semanticRank.set(entry.row.text, { ...entry, rank: index });
+      }
+    });
+
+    const entries = [...semanticRank.values()];
+    for (const row of keywordStage.results) {
+      if (!semanticRank.has(row.text)) {
+        // Defensive: a lexical candidate outside the semantic channel (both
+        // apply the same conditions, so this should not happen).
+        await this.embedRows([row]);
+        entries.push({ row, score: this.cosineTo(queryVector, row.text), rank: Number.MAX_SAFE_INTEGER });
+      }
+    }
+
+    const results = entries
+      .map((entry) => {
+        const lex = lexRank.get(entry.row.text);
+        const fusedScore = 1 / (K + entry.rank) + (lex === undefined ? 0 : 1 / (K + lex));
+        return { ...entry, fusedScore };
+      })
+      .sort((a, b) => b.fusedScore - a.fusedScore || b.score - a.score)
+      .slice(0, topK)
+      .map((entry) => ({ document: entry.row, score: entry.score }));
+
+    return {
+      results,
+      strategy: "hybrid",
+      matchedKeywords: keywordStage.matchedKeywords,
+      correctedKeywords: keywordStage.correctedKeywords,
+      candidatesConsidered: semanticRanked.length,
+      error: null,
+    };
+  }
+
+  /**
+   * Runs Kiara's keyword stage, returning validation errors as values.
+   */
+  private runKeywordStage(
+    store: Store<DocRow<TMeta>>,
+    query: string,
+    conditions: readonly Condition<DocRow<TMeta>>[],
+    candidateLimit: number,
+    match: "best" | "minimum",
+  ): KeywordSearchResult<DocRow<TMeta>> | QueryValidationError {
     const keywordSearch = new KeywordSearch(store);
     // Kiara rejects empty condition lists, so an inactive filter is expressed
     // by omitting `conditions` entirely.
@@ -138,30 +236,31 @@ export class KiaraRagIndex<TMeta extends object> {
       limit: candidateLimit,
       ...(conditions.length > 0 ? { conditions: [...conditions] } : {}),
     };
-
-    let keywordResult: KeywordSearchResult<DocRow<TMeta>>;
     try {
-      keywordResult =
-        (options.match ?? "best") === "minimum"
-          ? keywordSearch.minimumMatch(query, searchOptions)
-          : keywordSearch.bestMatch(query, searchOptions);
+      return match === "minimum"
+        ? keywordSearch.minimumMatch(query, searchOptions)
+        : keywordSearch.bestMatch(query, searchOptions);
     } catch (error) {
       if (error instanceof QueryValidationError) {
-        return {
-          results: [],
-          matchedKeywords: [],
-          correctedKeywords: {},
-          candidatesConsidered: 0,
-          error,
-        };
+        return error;
       }
       throw error;
     }
+  }
 
+  /**
+   * Pure lexical mode: Kiara candidates re-ranked by cosine similarity.
+   */
+  private async rankLexicalResults(
+    keywordResult: KeywordSearchResult<DocRow<TMeta>>,
+    query: string,
+    topK: number,
+  ): Promise<RetrieveResult<TMeta>> {
     const candidateRows = keywordResult.results;
     if (candidateRows.length === 0) {
       return {
         results: [],
+        strategy: "lexical",
         matchedKeywords: keywordResult.matchedKeywords,
         correctedKeywords: keywordResult.correctedKeywords,
         candidatesConsidered: 0,
@@ -170,18 +269,12 @@ export class KiaraRagIndex<TMeta extends object> {
     }
 
     const [queryVector] = await this.embedTexts([query]);
-    const uncachedRows = candidateRows.filter((row) => !this.vectorCache.has(row.text));
-    if (uncachedRows.length > 0) {
-      const vectors = await this.embedTexts(uncachedRows.map((row) => row.text));
-      uncachedRows.forEach((row, i) => {
-        this.vectorCache.set(row.text, vectors[i]);
-      });
-    }
+    await this.embedRows(candidateRows);
 
-    const scored: CandidateScore<TMeta>[] = candidateRows.map((row) => {
-      const vector = this.vectorCache.get(row.text);
-      return { row, score: vector === undefined ? 0 : cosineSimilarity(queryVector, vector) };
-    });
+    const scored = candidateRows.map((row) => ({
+      row,
+      score: this.cosineTo(queryVector, row.text),
+    }));
     scored.sort((a, b) => b.score - a.score);
 
     return {
@@ -189,11 +282,32 @@ export class KiaraRagIndex<TMeta extends object> {
         document: candidate.row,
         score: candidate.score,
       })),
+      strategy: "lexical",
       matchedKeywords: keywordResult.matchedKeywords,
       correctedKeywords: keywordResult.correctedKeywords,
       candidatesConsidered: candidateRows.length,
       error: null,
     };
+  }
+
+  /** Embeds any rows whose chunk text is not cached yet. */
+  private async embedRows(rows: readonly DocRow<TMeta>[]): Promise<void> {
+    const uncached = rows.filter((row) => !this.vectorCache.has(row.text));
+    if (uncached.length === 0) {
+      return;
+    }
+    const vectors = await this.embedTexts(uncached.map((row) => row.text));
+    uncached.forEach((row, i) => {
+      const vector = vectors[i];
+      if (vector) {
+        this.vectorCache.set(row.text, vector);
+      }
+    });
+  }
+
+  private cosineTo(queryVector: readonly number[], text: string): number {
+    const vector = this.vectorCache.get(text);
+    return vector === undefined ? 0 : cosineSimilarity(queryVector, vector);
   }
 
   /**

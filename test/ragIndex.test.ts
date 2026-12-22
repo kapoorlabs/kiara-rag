@@ -68,15 +68,64 @@ describe("createRagIndex", () => {
     expect(result.results[0]?.document.text).toContain("vacation");
   });
 
-  it("returns no results when a filter excludes every keyword match", async () => {
+  it("rescues filtered-out keyword misses via semantic fallback", async () => {
+    const index = createRagIndex<DocMeta>({
+      fields: [numberField("year"), textField("category", { caseInsensitive: true })],
+    });
+    await index.addDocuments(DOCS);
+
+    // No engineering row mentions "vacation": the keyword stage comes back
+    // empty, so auto mode falls back to semantic ranking — but strictly
+    // within the filter.
+    const result = await index.retrieve("vacation", {
+      where: [{ field: "category", operator: Operator.EQUAL, values: ["engineering"] }],
+    });
+
+    expect(result.error).toBeNull();
+    expect(result.strategy).toBe("semantic-fallback");
+    expect(result.results.length).toBeGreaterThan(0);
+    for (const chunk of result.results) {
+      expect(chunk.document.category).toBe("engineering");
+    }
+  });
+
+  it("strict lexical mode still returns an empty result set", async () => {
     const index = createRagIndex<DocMeta>({
       fields: [numberField("year"), textField("category", { caseInsensitive: true })],
     });
     await index.addDocuments(DOCS);
 
     const result = await index.retrieve("vacation", {
+      mode: "lexical",
       where: [{ field: "category", operator: Operator.EQUAL, values: ["engineering"] }],
     });
+
+    expect(result.error).toBeNull();
+    expect(result.results).toHaveLength(0);
+    expect(result.strategy).toBe("lexical");
+  });
+
+  it("fuses lexical and semantic channels in auto mode", async () => {
+    const index = createRagIndex<DocMeta>({
+      fields: [numberField("year"), textField("category", { caseInsensitive: true })],
+    });
+    await index.addDocuments(DOCS);
+
+    const result = await index.retrieve("paymnt terms");
+
+    expect(result.error).toBeNull();
+    expect(result.strategy).toBe("hybrid");
+    expect(result.results[0]?.document.text).toContain("payment terms");
+    expect(result.correctedKeywords["paymnt"]).toBe("payment");
+  });
+
+  it("returns no results for an empty query without fallback", async () => {
+    const index = createRagIndex<DocMeta>({
+      fields: [numberField("year"), textField("category", { caseInsensitive: true })],
+    });
+    await index.addDocuments(DOCS);
+
+    const result = await index.retrieve("   ");
 
     expect(result.error).toBeNull();
     expect(result.results).toHaveLength(0);

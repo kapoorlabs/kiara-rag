@@ -36,6 +36,14 @@ export interface RetrieveOptions<TMeta extends object> {
    * Default `"best"`.
    */
   readonly match?: "best" | "minimum";
+  /**
+   * Retrieval strategy. `"lexical"` uses only Kiara's keyword stage.
+   * `"auto"` (default) additionally ranks the whole filter-passing corpus by
+   * cosine similarity and fuses both channel rankings, so queries with weak
+   * keyword overlap can still retrieve through the semantic channel — and
+   * semantic-only ranking kicks in when the keyword stage finds nothing.
+   */
+  readonly mode?: "lexical" | "auto";
   /** Maximum number of chunks to return. Default 5. */
   readonly topK?: number;
   /** Maximum number of lexical candidates Kiara may return. Default 200. */
@@ -50,8 +58,10 @@ export interface RetrievedChunk<TMeta extends object> {
 }
 
 export interface RetrieveResult<TMeta extends object> {
-  /** Top-ranked chunks after the cosine re-ranking stage. */
+  /** Top-ranked chunks after the ranking stage. */
   readonly results: readonly RetrievedChunk<TMeta>[];
+  /** Which retrieval channel produced this result set. */
+  readonly strategy: "lexical" | "semantic-fallback" | "hybrid";
   /** Query keywords that matched the corpus. */
   readonly matchedKeywords: readonly string[];
   /** Typo corrections Kiara applied, keyed by the original query keyword. */
