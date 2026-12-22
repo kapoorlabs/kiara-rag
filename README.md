@@ -45,6 +45,34 @@ console.log(correctedKeywords);         // { paymnt: "payment" }
 
 No schema, no model download, no API key — the default embedder is a dependency-free feature-hashing embedder, and Kiara corrects typos in query keywords out of the box.
 
+## When to use it (and when not to)
+
+**Good fit — use it:**
+- You need retrieval **inside your app or agent process**: docs sites, policy handbooks, product FAQs, agent tool/skill catalogs, offline or local-first apps.
+- Your corpus is structured or filterable, and queries usually carry a keyword, filter, or typo — Kiara's narrowing makes embedding work tiny and private.
+- You want **no data to leave the machine** — no vector DB, no embedding API, no telemetry.
+
+**Poor fit — reach for something else:**
+- You need cross-lingual or deeply semantic recall over an unstructured corpus **with zero lexical anchor** and you're happy sending every document to an external embedding API — a hosted vector DB does that out of the box.
+- Your corpus is millions of chunks and must be shared across services — that's a server-side vector database's job.
+
+The honest contract: `kiara-rag` is a **filter-first, private, in-process retrieval layer**. Measured quality numbers and their limits are in [EVALUATION.md](./EVALUATION.md).
+
+## Hybrid retrieval (default) and semantic fallback
+
+Since v0.2.0, `retrieve()` runs two channels and fuses them: Kiara's keyword channel and a cosine-similarity channel over the whole filter-passing corpus. Results carry a `strategy` field so you can see which channel won:
+
+- `"hybrid"` — both channels contributed (the normal case).
+- `"semantic-fallback"` — the keyword stage found nothing; semantic ranking rescued the query, **strictly inside your filters**.
+- `"lexical"` — pure keyword mode (`mode: "lexical"`), or an empty/precise-miss result.
+
+```ts
+const { results, strategy } = await index.retrieve("time away from work");
+console.log(strategy); // "hybrid" | "semantic-fallback" | "lexical" | "hybrid-expanded"
+```
+
+Query expansion (pseudo-relevance feedback) is available via `{ expand: true }` — measure it on your corpus first; it is off by default.
+
 ## Structured filters (the whole point)
 
 Describe metadata fields once, then combine them freely on every query. Filters run **inside** Kiara before any embedding work:

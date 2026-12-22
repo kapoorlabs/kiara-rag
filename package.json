@@ -1,6 +1,6 @@
 {
   "name": "@kapoorlabs/kiara-rag",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Client-side RAG retrieval for Kiara TS: structured metadata filters and typo-tolerant keyword search prune the corpus before any embedding work. Private, offline, zero backend.",
   "license": "MIT",
   "type": "module",
