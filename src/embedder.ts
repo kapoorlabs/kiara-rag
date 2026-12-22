@@ -13,7 +13,12 @@ function fnv1a(text: string, seed: number): number {
   return hash;
 }
 
-function tokenize(text: string): string[] {
+/**
+ * Splits text into lowercase word tokens, matching how the default hashing
+ * embedder sees chunk text. Exported so features like query expansion can
+ * analyze text consistently with the default embedder.
+ */
+export function tokenizeWords(text: string): string[] {
   return text
     .toLowerCase()
     .split(/[^a-z0-9]+/)
@@ -34,7 +39,7 @@ export function hashingEmbedder(dimensions = 256): EmbeddingFunction {
   return async (texts) =>
     texts.map((text) => {
       const vector = new Array<number>(dimensions).fill(0);
-      const tokens = tokenize(text);
+      const tokens = tokenizeWords(text);
       const features = [...tokens];
       for (let i = 0; i + 1 < tokens.length; i++) {
         features.push(`${tokens[i]} ${tokens[i + 1]}`);

@@ -4,7 +4,7 @@ export {
   type KiaraRagIndexOptions,
 } from "./ragIndex.js";
 export { chunkText, type ChunkerOptions } from "./chunker.js";
-export { hashingEmbedder, transformersEmbedder } from "./embedder.js";
+export { hashingEmbedder, transformersEmbedder, tokenizeWords } from "./embedder.js";
 export { cosineSimilarity, dotProduct, l2Normalize } from "./vectorMath.js";
 export type {
   DocRow,

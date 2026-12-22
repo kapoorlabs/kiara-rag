@@ -22,8 +22,8 @@ function modeOptions(mode) {
   switch (mode) {
     case "lexical": return { mode: "lexical" };
     case "auto": return {}; // "auto" is the library default
-    case "hybrid": return { mode: "hybrid" };
-    case "expand": return { mode: "hybrid", expand: true };
+    case "hybrid": return { mode: "auto" };
+    case "expand": return { mode: "auto", expand: true };
     default: throw new Error(`Unknown mode: ${mode}`);
   }
 }

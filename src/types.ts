@@ -44,6 +44,13 @@ export interface RetrieveOptions<TMeta extends object> {
    * semantic-only ranking kicks in when the keyword stage finds nothing.
    */
   readonly mode?: "lexical" | "auto";
+  /**
+   * Pseudo-relevance feedback: when the first pass produces results with a
+   * lexical anchor (`strategy: "hybrid"`), terms harvested from the top
+   * chunks extend the query and the pipeline reruns; both passes are fused.
+   * Off by default.
+   */
+  readonly expand?: boolean;
   /** Maximum number of chunks to return. Default 5. */
   readonly topK?: number;
   /** Maximum number of lexical candidates Kiara may return. Default 200. */
@@ -61,7 +68,7 @@ export interface RetrieveResult<TMeta extends object> {
   /** Top-ranked chunks after the ranking stage. */
   readonly results: readonly RetrievedChunk<TMeta>[];
   /** Which retrieval channel produced this result set. */
-  readonly strategy: "lexical" | "semantic-fallback" | "hybrid";
+  readonly strategy: "lexical" | "semantic-fallback" | "hybrid" | "hybrid-expanded";
   /** Query keywords that matched the corpus. */
   readonly matchedKeywords: readonly string[];
   /** Typo corrections Kiara applied, keyed by the original query keyword. */

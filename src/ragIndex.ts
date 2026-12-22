@@ -12,7 +12,7 @@ import {
   type StoreOptions,
 } from "@kapoorlabs/kiara-ts";
 import { chunkText } from "./chunker.js";
-import { hashingEmbedder } from "./embedder.js";
+import { hashingEmbedder, tokenizeWords } from "./embedder.js";
 import { cosineSimilarity } from "./vectorMath.js";
 import type {
   DocRow,
@@ -61,6 +61,9 @@ export class KiaraRagIndex<TMeta extends object> {
   // Embeddings are a pure function of the chunk text, so caching by text is
   // safe even when Kiara hands back copied row objects.
   private readonly vectorCache = new Map<string, number[]>();
+  // Term -> number of rows containing the term, computed lazily for query
+  // expansion and invalidated whenever the corpus changes.
+  private termStats: Map<string, number> | null = null;
 
   constructor(options: KiaraRagIndexOptions<TMeta> = {}) {
     this.schema = defineSchema<DocRow<TMeta>>([
@@ -99,6 +102,7 @@ export class KiaraRagIndex<TMeta extends object> {
       }
     }
     this.storeDirty = true;
+    this.termStats = null;
   }
 
   /** Removes all documents and cached embeddings. */
@@ -107,21 +111,132 @@ export class KiaraRagIndex<TMeta extends object> {
     this.vectorCache.clear();
     this.store = null;
     this.storeDirty = false;
+    this.termStats = null;
+  }
+
+  /** Term -> number of rows containing it, computed once per corpus state. */
+  private termDocFrequency(): Map<string, number> {
+    if (this.termStats === null) {
+      const stats = new Map<string, number>();
+      for (const row of this.rows) {
+        for (const term of new Set(tokenizeWords(row.text))) {
+          stats.set(term, (stats.get(term) ?? 0) + 1);
+        }
+      }
+      this.termStats = stats;
+    }
+    return this.termStats;
   }
 
   /**
-   * Runs the retrieval pipeline. Kiara first applies the structured `where`
-   * conditions and typo-tolerant keyword matching. With `mode: "lexical"`
-   * the surviving candidates are re-ranked by cosine similarity. With the
-   * default `"auto"`, the whole filter-passing corpus is also ranked by
-   * cosine and fused with the keyword ranking (reciprocal-rank fusion), and
-   * semantic-only ranking rescues queries where the keyword stage finds
-   * nothing. Invalid `where` conditions are reported through `result.error`
-   * instead of throwing, mirroring the kiara-react hooks.
+   * Runs the retrieval pipeline: a Kiara keyword stage (structured `where`
+   * conditions plus typo-tolerant matching) feeds a cosine ranking stage —
+   * either lexical-only (`mode: "lexical"`) or fused with a corpus-wide
+   * semantic channel (`mode: "auto"`, default). With `expand`, the first
+   * pass seeds a pseudo-relevance-feedback second pass. Invalid `where`
+   * conditions are reported through `result.error` instead of throwing,
+   * mirroring the kiara-react hooks.
    */
   async retrieve(
     query: string,
     options: RetrieveOptions<TMeta> = {},
+  ): Promise<RetrieveResult<TMeta>> {
+    const base = await this.retrieveBase(query, options);
+
+    if (
+      !options.expand ||
+      base.error !== null ||
+      base.strategy !== "hybrid" ||
+      base.results.length === 0
+    ) {
+      return base;
+    }
+    return this.expandAndRerank(query, options, base);
+  }
+
+  /**
+   * Pseudo-relevance feedback: harvest terms from the top-ranked chunks
+   * (data-driven stopword gate: no term occurring in more than half of the
+   * corpus is eligible), rerun the pipeline with the expanded query, and
+   * fuse both passes with reciprocal-rank fusion. Requires a lexical anchor
+   * (`strategy: "hybrid"`) — with no keyword signal there is nothing to
+   * expand from, so semantic-fallback results are returned untouched.
+   */
+  private async expandAndRerank(
+    query: string,
+    options: RetrieveOptions<TMeta>,
+    base: RetrieveResult<TMeta>,
+  ): Promise<RetrieveResult<TMeta>> {
+    const queryTerms = new Set(tokenizeWords(query));
+    const docFrequency = this.termDocFrequency();
+    const halfCorpus = this.rows.length / 2;
+
+    const candidates = new Map<string, number>();
+    for (const chunk of base.results.slice(0, 2)) {
+      for (const term of new Set(tokenizeWords(chunk.document.text))) {
+        if (queryTerms.has(term) || (docFrequency.get(term) ?? 0) > halfCorpus) {
+          continue;
+        }
+        candidates.set(term, (candidates.get(term) ?? 0) + 1);
+      }
+    }
+
+    const expansionTerms = [...candidates.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 5)
+      .map(([term]) => term);
+
+    if (expansionTerms.length === 0) {
+      return base;
+    }
+
+    const second = await this.retrieveBase(
+      [...queryTerms, ...expansionTerms].join(" "),
+      options,
+    );
+
+    // Reciprocal-rank fusion of the original and expanded passes. The
+    // reported `score` stays the cosine similarity of the winning chunk.
+    const K = 60;
+    const fused = new Map<string, { chunk: (typeof base.results)[number]; score: number }>();
+    base.results.forEach((chunk, index) => {
+      fused.set(chunk.document.text, { chunk, score: 1 / (K + index) });
+    });
+    second.results.forEach((chunk, index) => {
+      const prior = fused.get(chunk.document.text);
+      const score = 1 / (K + index);
+      fused.set(chunk.document.text, {
+        chunk,
+        score: prior === undefined ? score : prior.score + score,
+      });
+    });
+
+    return {
+      results: [...fused.values()]
+        .sort((a, b) => b.score - a.score || b.chunk.score - a.chunk.score)
+        .slice(0, options.topK ?? 5)
+        .map((entry) => ({
+          document: entry.chunk.document,
+          score: entry.chunk.score,
+        })),
+      strategy: "hybrid-expanded",
+      matchedKeywords: second.matchedKeywords,
+      correctedKeywords: second.correctedKeywords,
+      candidatesConsidered: second.candidatesConsidered,
+      error: second.error,
+    };
+  }
+
+  /**
+   * Single retrieval pass: Kiara applies the structured `where` conditions
+   * and typo-tolerant keyword matching, then either the surviving lexical
+   * candidates are re-ranked by cosine similarity ("lexical") or the whole
+   * filter-passing corpus is ranked by cosine and fused with the keyword
+   * ranking ("auto", default).
+   */
+  private async retrieveBase(
+    query: string,
+    options: RetrieveOptions<TMeta>,
   ): Promise<RetrieveResult<TMeta>> {
     const store = this.ensureStore();
     const topK = options.topK ?? 5;
